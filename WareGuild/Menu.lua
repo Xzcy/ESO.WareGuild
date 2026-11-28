@@ -4,11 +4,35 @@ local LAM = LibAddonMenu2
 ---------------------
 ----Tool Function----
 ---------------------
-local GuildD1A, GuildD1B, GuildD2A, GuildD2B, GuildD3A, GuildD3B, GuildD4A, GuildD4B, GuildD5A, GuildD5B
-local GuildFuzzy1, GuildFuzzy2, GuildFuzzy3, GuildFuzzy4, GuildFuzzy5 = false, false, false, false, false
-local GuildS1A, GuildS1B, GuildS2A, GuildS2B, GuildS3A, GuildS3B, GuildS4A, GuildS4B, GuildS5A, GuildS5B = 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-local GuildS1C, GuildS2C, GuildS3C, GuildS4C, GuildS5C = 1, 1, 1, 1, 1
+--Transient menu state of each of the five guild bank slots. Only the
+--guild index differs between the five sections, so the controls are
+--built by GuildSelector/GuildRules below instead of being copied.
+--Item: selected item link; Material: selected store type; Fuzzy;
+--TakeTo/StoreTo: slider values; Line: selected rule line.
+local GuildState = {}
+for GuildIndex = 1, 5 do
+  GuildState[GuildIndex] = {Item = nil, Material = nil, Fuzzy = false,
+    TakeTo = 0, StoreTo = 0, Line = 1}
+end
 local ClipGuild, ClipSteps = false, {}
+-- local function KnowledgeDepositButton(GuildIndex)
+  -- return {
+    -- type = "button",
+    -- name = WG.Lang.GUILD_STORE_UNKNOWN,
+    -- tooltip = WG.Lang.GUILD_STORE_UNKNOWN_TOOLTIP,
+    -- disabled = function() return not WG.HasCharacterKnowledge() end,
+    -- func = function()
+      -- local GuildId = WG.SV.Guild[GuildIndex]
+      -- if not GuildId or not WG.HasCharacterKnowledge() then return end
+      -- local Rules = WG.SV["Guild" .. GuildIndex]
+      -- for _, Rule in ipairs(Rules) do
+        -- if Rule.Type == WAREGUILD_STORE_UNKNOWN then return end
+      -- end
+      -- table.insert(Rules, {GuildId = GuildId, Type = WAREGUILD_STORE_UNKNOWN})
+    -- end,
+    -- width = "full",
+  -- }
+-- end
 local MaterialChoices = {
   "/", 
   WG.Lang.BLACKSMITH, 
@@ -53,18 +77,21 @@ local function ItemList()
   local Link = {"/", }
   local Repeat = {}
   local Sort = {}
-  for i = 0, GetBagSize(1) do
+  for i = 0, GetBagSize(1) - 1 do
     local Tep = GetItemLink(1, i)
     if Tep ~= "" then
       if not Repeat[Tep] then
-        table.insert(Sort, {Tep, GetItemLinkItemId(Tep)})
+        table.insert(Sort, {Tep, GetItemLinkDisplayQuality(Tep),
+          LocaleAwareToLower(zo_strformat(SI_TOOLTIP_ITEM_NAME, GetItemLinkName(Tep)))})
         Repeat[Tep] = true
       end
     end
   end
   table.sort(Sort, 
     function(a, b)
-      return a[2] < b[2]
+      if a[2] ~= b[2] then return a[2] < b[2] end
+      if a[3] ~= b[3] then return a[3] < b[3] end
+      return a[1] < b[1]
     end
   )
   for i = 1, #Sort do
@@ -96,6 +123,378 @@ local function CopySteps(GuildId, StepsTable)
     table.insert(Tep, Step)
   end
   return Tep
+end
+
+--Insert one rule (step) into the rule list of guild bank GuildIndex.
+local function InsertStep(GuildIndex, Step)
+  Step["GuildId"] = WG.SV.Guild[GuildIndex]
+  table.insert(WG.SV["Guild" .. GuildIndex], Step)
+end
+
+--One item rule (step) built from the menu state: fuzzy rules match the
+--ItemId, plain rules keep the whole item link. Count is optional.
+local function ItemStep(GuildIndex, State, RuleType, Count)
+  local Step = {["Type"] = RuleType}
+  if Count then Step["Count"] = Count end
+  if State.Fuzzy then
+    Step["ItemId"] = GetItemLinkItemId(State.Item)
+  else
+    Step["ItemLink"] = State.Item
+  end
+  return InsertStep(GuildIndex, Step)
+end
+
+--LibCustomMenu supplies the two actions; the native dialog supplies the editor.
+local ContextDialog = "WAREGUILD_ITEM_RULE"
+local ContextRegistered = false
+
+local function CurrentGuildId(Index)
+  local Id = WG.SV.Guild[Index]
+  if not Id or Id == 0 then return end
+  for MemberIndex = 1, 5 do
+    if GetGuildId(MemberIndex) == Id then return Id end
+  end
+end
+
+local function RuleQuantity(Edit)
+  return math.max(1, math.min(200, math.floor(tonumber(Edit:GetText()) or 1)))
+end
+
+local function CanSaveContextRule(Dialog)
+  if not Dialog.data or Dialog.data.Settings ~= WG.SV then return false end
+  for Index, Check in ipairs(Dialog.GuildChecks) do
+    if ZO_CheckButton_IsChecked(Check) and Check.GuildId and Check.GuildId == CurrentGuildId(Index) then
+      return true
+    end
+  end
+  return false
+end
+
+local function SaveContextRule(Dialog)
+  if not CanSaveContextRule(Dialog) then return end
+  local Data = Dialog.data
+  local All = Data.Stackable and ZO_CheckButton_IsChecked(Dialog.AllCheck)
+  local RuleType
+  if Data.Take then RuleType = All and WAREGUILD_TAKE_ALL or WAREGUILD_TAKE_TO
+  else RuleType = All and WAREGUILD_STORE_ALL or WAREGUILD_STORE_TO end
+  local Count
+  if not All then Count = Data.Stackable and RuleQuantity(Dialog.Quantity) or 1 end
+  for Index, Check in ipairs(Dialog.GuildChecks) do
+    if ZO_CheckButton_IsChecked(Check) and Check.GuildId and Check.GuildId == CurrentGuildId(Index) then
+      ItemStep(Index, {Item = Data.Link, Fuzzy = Data.Stackable}, RuleType, Count)
+    end
+  end
+end
+
+local function RegisterContextDialog(Dialog)
+  local Decrease, Increase = Dialog:GetNamedChild("Decrease"), Dialog:GetNamedChild("Increase")
+  Dialog.Quantity = Dialog:GetNamedChild("QuantityBox"):GetNamedChild("Edit")
+  Dialog.Quantity:SetTextType(TEXT_TYPE_NUMERIC_UNSIGNED_INT)
+  Dialog.Quantity:SetMaxInputChars(3)
+  Dialog.Quantity:SetHandler("OnFocusLost", function(Edit) Edit:SetText(tostring(RuleQuantity(Edit))) end)
+  Dialog.Quantity:SetHandler("OnEnter", function(Edit) Edit:LoseFocus() end)
+  local function Adjust(Delta)
+    Dialog.Quantity:SetText(tostring(math.max(1, math.min(200, RuleQuantity(Dialog.Quantity) + Delta))))
+  end
+  Decrease:SetHandler("OnClicked", function() Adjust(-1) end)
+  Increase:SetHandler("OnClicked", function() Adjust(1) end)
+  Dialog.AllCheck = Dialog:GetNamedChild("All")
+  local function UpdateQuantity()
+    local Enabled = Dialog.data.Stackable and not ZO_CheckButton_IsChecked(Dialog.AllCheck)
+    if not Enabled then Dialog.Quantity:LoseFocus() end
+    Dialog.Quantity:SetEditEnabled(Enabled)
+    Decrease:SetEnabled(Enabled)
+    Increase:SetEnabled(Enabled)
+  end
+  ZO_CheckButton_SetLabelText(Dialog.AllCheck, WG.Lang.CONTEXT_ALL)
+  ZO_CheckButton_SetToggleFunction(Dialog.AllCheck, UpdateQuantity)
+  Dialog.GuildChecks = {}
+  for Index = 1, 5 do
+    local Check = Dialog:GetNamedChild("Guild" .. Index)
+    Dialog.GuildChecks[Index] = Check
+    ZO_CheckButton_SetToggleFunction(Check, function()
+      ZO_Dialogs_UpdateButtonVisibilityAndEnabledState(Dialog)
+    end)
+  end
+  Dialog:GetNamedChild("Guilds"):SetText(WG.Lang.CONTEXT_GUILDS)
+
+  ZO_Dialogs_RegisterCustomDialog(ContextDialog, {
+    customControl = Dialog,
+    title = {text = WG.title},
+    mainText = {text = "<<1>>"},
+    setup = function(Control, Data)
+      Control:GetNamedChild("QuantityLabel"):SetText(Data.Take and WG.Lang.CONTEXT_TAKE_COUNT
+        or WG.Lang.CONTEXT_STORE_COUNT)
+      Control.Quantity:SetText("1")
+      ZO_CheckButton_SetCheckState(Control.AllCheck, false)
+      Control.AllCheck:SetHidden(not Data.Stackable)
+      UpdateQuantity()
+      for Index, Check in ipairs(Control.GuildChecks) do
+        local Id = CurrentGuildId(Index)
+        Check.GuildId = Id
+        ZO_CheckButton_SetCheckState(Check, false)
+        ZO_CheckButton_SetLabelText(Check, Index .. ". " .. (Id and GetGuildName(Id) or WG.Lang.CONTEXT_NO_GUILD))
+        ZO_CheckButton_SetEnableState(Check, Id ~= nil)
+      end
+      ZO_Dialogs_UpdateButtonVisibilityAndEnabledState(Control)
+    end,
+    buttons = {
+      {control = Dialog:GetNamedChild("Confirm"), text = WG.Lang.CONTEXT_SAVE,
+        enabled = CanSaveContextRule, callback = SaveContextRule},
+      {control = Dialog:GetNamedChild("Cancel"), text = SI_DIALOG_CANCEL},
+    },
+  })
+end
+
+function WG.RegisterItemContextMenu()
+  local LCM = LibCustomMenu
+  if ContextRegistered or not LCM or not LCM.RegisterContextMenu
+    or not AddCustomSubMenuItem or not WareGuildItemRuleDialog then return end
+  RegisterContextDialog(WareGuildItemRuleDialog)
+  LCM:RegisterContextMenu(function(Row)
+    local BagId, SlotId = ZO_Inventory_GetBagAndIndex(Row)
+    if not BagId or SlotId == nil then return end
+    local Link = GetItemLink(BagId, SlotId)
+    if not Link or Link == "" or GetItemLinkItemId(Link) == 0 then return end
+    local _, MaxStack = GetSlotStackSize(BagId, SlotId)
+    if not MaxStack or MaxStack < 1 then return end
+    local Name = zo_strformat(SI_TOOLTIP_ITEM_NAME, GetItemLinkName(Link))
+    local Quality = GetItemLinkDisplayQuality(Link)
+    if Quality then Name = GetItemQualityColor(Quality):Colorize(Name) end
+    local function Entry(Take, Text)
+      local Label = zo_strformat(Text, Name)
+      return {label = Label, callback = function()
+        ZO_Dialogs_ShowDialog(ContextDialog, {Link = Link, Stackable = MaxStack > 1,
+          Take = Take, Settings = WG.SV}, {mainTextParams = {Label}})
+      end}
+    end
+    AddCustomSubMenuItem(WG.title, {Entry(true, WG.Lang.CONTEXT_TAKE), Entry(false, WG.Lang.CONTEXT_STORE)})
+  end, LCM.CATEGORY_LATE)
+  ContextRegistered = true
+end
+
+--Dropdown assigning a guild to guild bank slot GuildIndex. Changing the
+--guild empties the rule list, as before.
+local function GuildSelector(GuildIndex)
+  return {
+    type = "dropdown",
+    name = GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER) .. " " .. GuildIndex,
+    choices = GuildList(),
+    choicesValues = select(2, GuildList()),
+    scrollable = true,
+    getFunc = function() if WG.SV.Guild[GuildIndex] then return WG.SV.Guild[GuildIndex] else return false end end,
+    setFunc = function(var)
+      if WG.SV.Guild[GuildIndex] ~= var then
+        WG.SV.Guild[GuildIndex] = var
+        WG.SV["Guild" .. GuildIndex] = {}
+      end
+    end,
+    width = "full",
+  }
+end
+
+--Submenu with the deposit/withdraw rules of guild bank GuildIndex:
+--item selection, fuzzy toggle, withdraw/store (all or up to a count),
+--craft materials, daily writs, and the rule list editor. Identical for
+--the five guilds; only the index (and the saved rule list) differs.
+local function GuildRules(GuildIndex)
+  local State = GuildState[GuildIndex]
+  return {
+    type = "submenu",
+    name = function() return GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER) .. " " .. GuildIndex .. " > " .. GetGuildName(WG.SV.Guild[GuildIndex] or 0) end,
+    disabled = function() if WG.SV.Guild[GuildIndex] then return false else return true end end,
+    controls = {
+      { --Item Scroll
+      type = "dropdown",
+      name = WG.Lang.GUILD_ITEM_SCROLL,
+      choices = ItemList(),
+      scrollable = true,
+      getFunc = function() if State.Item then return State.Item else return "/" end end,
+      setFunc = function(var)
+        if var ~= "/" then
+          State.Item = var
+        else
+          State.Item = nil
+        end
+      end,
+      reference = "WG_Guild_" .. GuildIndex .. "_Item",
+      width = "full",
+      },
+      { --Fuzzy
+      type = "checkbox",
+      name = WG.Lang.GUILD_FUZZY,
+      tooltip = WG.Lang.GUILD_FUZZY_TOOLTIP,
+      getFunc = function() return State.Fuzzy end,
+      setFunc = function(var) State.Fuzzy = var end,
+      width = "half",
+      },
+       { --UpdateList
+      type = "button",
+      name = WG.Lang.GUILD_UPDATE_ITEM_LIST,
+      func = function()
+        State.Item = nil
+        local Control = _G["WG_Guild_" .. GuildIndex .. "_Item"]
+        Control.data.choices = ItemList()
+        Control:UpdateChoices()
+      end,
+      width = "half",
+      },
+      {
+    type = "button",
+    name = WG.Lang.GUILD_STORE_UNKNOWN,
+    tooltip = WG.Lang.GUILD_STORE_UNKNOWN_TOOLTIP,
+    disabled = function() return not WG.HasCharacterKnowledge() end,
+    func = function()
+      if not WG.HasCharacterKnowledge() then return end
+      InsertStep(GuildIndex, {["Type"] = WAREGUILD_STORE_UNKNOWN})
+    end,
+    width = "half",
+  },
+      { --Withdraw every bank item unknown to the active character.
+    type = "button",
+    name = WG.Lang.GUILD_TAKE_UNKNOWN,
+    tooltip = WG.Lang.GUILD_TAKE_UNKNOWN_TOOLTIP,
+    disabled = function() return not WG.HasCharacterKnowledge() end,
+    func = function()
+      if not WG.HasCharacterKnowledge() then return end
+      InsertStep(GuildIndex, {["Type"] = WAREGUILD_TAKE_UNKNOWN})
+    end,
+    width = "half",
+  },
+     
+      { --Withdraw all
+      type = "button",
+      name = WG.Lang.GUILD_TAKE_ALL,
+      func = function()
+        if not State.Item then return end
+        ItemStep(GuildIndex, State, WAREGUILD_TAKE_ALL)
+      end,
+      width = "half",
+      },
+      { --Store All
+      type = "button",
+      name = WG.Lang.GUILD_STORE_ALL,
+      func = function()
+        if not State.Item then return end
+        ItemStep(GuildIndex, State, WAREGUILD_STORE_ALL)
+      end,
+      width = "half",
+      },
+      { --TakeTo
+      type = "slider",
+      name = WG.Lang.GUILD_TAKE_TO_SLIDER,
+      getFunc = function() return 0 end,
+      setFunc = function(var) State.TakeTo = var end,
+      min = 0,
+      max = 10000,
+      step = 1,
+      width = "half",
+      },
+      {
+      type = "button",
+      name = WG.Lang.GUILD_TAKE_TO,
+      func = function()
+        if not State.Item then return end
+        ItemStep(GuildIndex, State, WAREGUILD_TAKE_TO, State.TakeTo)
+      end,
+      width = "half",
+      },
+      { --StoreTo
+      type = "slider",
+      name = WG.Lang.GUILD_STORE_TO_SLIDER,
+      getFunc = function() return 0 end,
+      setFunc = function(var) State.StoreTo = var end,
+      min = 0,
+      max = 10000,
+      step = 1,
+      width = "half",
+      },
+      {
+      type = "button",
+      name = WG.Lang.GUILD_STORE_TO,
+      func = function()
+        if not State.Item then return end
+        ItemStep(GuildIndex, State, WAREGUILD_STORE_TO, State.StoreTo)
+      end,
+      width = "half",
+      },
+      {
+      type = "header",
+      name = GetString(SI_FURNITURETHEMETYPE1),
+      },
+      { --Store Craft Materials
+      type = "dropdown",
+      name = WG.Lang.GUILD_STORE_ALL_TYPE_DROP,
+      choices = MaterialChoices,
+      choicesValues = MaterialChoicesValue,
+      scrollable = true,
+      getFunc = function() return "/" end,
+      setFunc = function(var)
+        if var ~= "/" then
+          State.Material = var
+        else
+          State.Material = nil
+        end
+      end,
+      width = "full",
+      },
+      { --Withdraw for Daily Writs
+      type = "button",
+      name = WG.Lang.GUILD_TAKE_WRITS,
+      tooltip = WG.Lang.GUILD_TAKE_WRITS_TOOLTIP,
+      func = function()
+        InsertStep(GuildIndex, {["Type"] = WAREGUILD_DAILY})
+      end,
+      width = "half",
+      },
+      {
+      type = "button",
+      name = WG.Lang.GUILD_STORE_ALL_TYPE,
+      func = function()
+        if not State.Material then return end
+        InsertStep(GuildIndex, {["Type"] = State.Material})
+      end,
+      width = "half",
+      },
+      {
+      type = "header",
+      name = WG.Lang.GUILD_HEADER_STEPS,
+      },
+      { --Rules Display
+      type = "description",
+      title = GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER) .. " " .. GuildIndex .. " > ",
+      text = function() return Desc(WG.SV["Guild" .. GuildIndex]) end,
+      width = "full",
+      enableLinks = true,
+      },
+      { --Which Line
+      type = "slider",
+      name = WG.Lang.GUILD_STEPS_SLIDER,
+      getFunc = function() return 1 end,
+      setFunc = function(var) State.Line = var end,
+      min = 1,
+      max = 1000,
+      step = 1,
+      width = "full",
+      },
+      { --Empty Rule
+      type = "button",
+      name = WG.Lang.GUILD_STEPS_EMPTY,
+      func = function()
+        WG.SV["Guild" .. GuildIndex] = {}
+      end,
+      width = "half",
+      },
+      { --Delete Rule
+      type = "button",
+      name = WG.Lang.GUILD_STEPS_DELETE,
+      func = function()
+        table.remove(WG.SV["Guild" .. GuildIndex], State.Line)
+      end,
+      width = "half",
+      },
+    },
+  }
 end
 
 ------------
@@ -181,6 +580,22 @@ function WG.BuildMenu()
 		setFunc = function(var) WG.SV.IgnoreInventory = var end,
     width = "full",
     },
+    { --Use LazyCrafting Queue
+		type = "checkbox",
+		name = WG.Lang.SETTING_LAZYCRAFTING,
+    tooltip = WG.Lang.SETTING_LAZYCRAFTING_TOOLTIP,
+		getFunc = function() return WG.SV.LazyCrafting end,
+		setFunc = function(var) WG.SV.LazyCrafting = var end,
+    width = "full",
+    },
+    { --Take Finished Products Instead of Materials
+		type = "checkbox",
+		name = WG.Lang.SETTING_LAZYCRAFTING_PRODUCT,
+    tooltip = WG.Lang.SETTING_LAZYCRAFTING_PRODUCT_TOOLTIP,
+		getFunc = function() return WG.SV.LazyCraftingProduct end,
+		setFunc = function(var) WG.SV.LazyCraftingProduct = var end,
+    width = "full",
+    },
     {
     type = "divider",
     alpha = 0.2,
@@ -222,1022 +637,16 @@ function WG.BuildMenu()
 		type = "description",
 		title = WG.Lang.SETTING_GUILD_TIPS,
     },
-    { --Guild 1
-    type = "dropdown",
-    name = GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 1",
-    choices = GuildList(),
-    choicesValues = select(2, GuildList()),
-    scrollable = true,
-    getFunc = function() if WG.SV.Guild[1] then return WG.SV.Guild[1] else return false end end,
-    setFunc = function(var)
-      if WG.SV.Guild[1] ~= var then
-        WG.SV.Guild[1] = var
-        WG.SV.Guild1 = {}
-      end
-    end,
-    width = "full",
-    },
-    { --Guild 2
-    type = "dropdown",
-    name = GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 2", 
-    choices = GuildList(),
-    choicesValues = select(2, GuildList()),
-    scrollable = true,
-    getFunc = function() if WG.SV.Guild[2] then return WG.SV.Guild[2] else return false end end,
-    setFunc = function(var)
-      if WG.SV.Guild[2] ~= var then
-        WG.SV.Guild[2] = var
-        WG.SV.Guild2 = {}
-      end
-    end,
-    width = "full",
-    },
-    { --Guild 3
-    type = "dropdown",
-    name = GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 3", 
-    choices = GuildList(),
-    choicesValues = select(2, GuildList()),
-    scrollable = true,
-    getFunc = function() if WG.SV.Guild[3] then return WG.SV.Guild[3] else return false end end,
-    setFunc = function(var)
-      if WG.SV.Guild[3] ~= var then
-        WG.SV.Guild[3] = var
-        WG.SV.Guild3 = {}
-      end
-    end,
-    width = "full",
-    },
-    { --Guild 4
-    type = "dropdown",
-    name = GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 4", 
-    choices = GuildList(),
-    choicesValues = select(2, GuildList()),
-    scrollable = true,
-    getFunc = function() if WG.SV.Guild[4] then return WG.SV.Guild[4] else return false end end,
-    setFunc = function(var)
-      if WG.SV.Guild[4] ~= var then
-        WG.SV.Guild[4] = var
-        WG.SV.Guild4 = {}
-      end
-    end,
-    width = "full",
-    },
-    { --Guild 5
-    type = "dropdown",
-    name = GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 5", 
-    choices = GuildList(),
-    choicesValues = select(2, GuildList()),
-    scrollable = true,
-    getFunc = function() if WG.SV.Guild[5] then return WG.SV.Guild[5] else return false end end,
-    setFunc = function(var)
-      if WG.SV.Guild[5] ~= var then
-        WG.SV.Guild[5] = var
-        WG.SV.Guild5 = {}
-      end
-    end,
-    width = "full",
-    },
-    
-    { --Guild Rule 1
-    type = "submenu",
-		name = function() return GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 1 > "..GetGuildName(WG.SV.Guild[1] or 0) end,
-    disabled = function() if WG.SV.Guild[1] then return false else return true end end,
-		controls = {
-        { --Item Scroll
-        type = "dropdown",
-        name = WG.Lang.GUILD_ITEM_SCROLL, 
-        choices = ItemList(),
-        scrollable = true,
-        getFunc = function() if GuildD1A then return GuildD1A else return "/" end end,
-        setFunc = function(var) 
-          if var ~= "/" then 
-            GuildD1A = var
-          else 
-            GuildD1A = nil
-          end
-        end,
-        reference = "WG_Guild_1_Item",
-        width = "full",
-        },
-        { --Fuzzy
-        type = "checkbox",
-        name = WG.Lang.GUILD_FUZZY,
-        tooltip = WG.Lang.GUILD_FUZZY_TOOLTIP,
-        getFunc = function() return GuildFuzzy1 end,
-        setFunc = function(var) GuildFuzzy1 = var end,
-        width = "half",
-        },
-        { --UpdateList
-        type = "button",
-        name = WG.Lang.GUILD_UPDATE_ITEM_LIST,
-        func = function()
-          GuildD1A = nil
-          WG_Guild_1_Item.data.choices = ItemList()
-          WG_Guild_1_Item:UpdateChoices()
-        end,
-        width = "half",	
-        },
-        { --Withdraw all
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_ALL,
-        func = function()
-          if not GuildD1A then return end
-          if GuildFuzzy1 then
-            table.insert(WG.SV.Guild1, {["GuildId"] = WG.SV.Guild[1], ["Type"] = WAREGUILD_TAKE_ALL, ["ItemId"] = GetItemLinkItemId(GuildD1A)})
-          else
-            table.insert(WG.SV.Guild1, {["GuildId"] = WG.SV.Guild[1], ["Type"] = WAREGUILD_TAKE_ALL, ["ItemLink"] = GuildD1A})
-          end
-        end,
-        width = "half",	
-        },
-        { --Store All
-        type = "button",
-        name = WG.Lang.GUILD_STORE_ALL,
-        func = function()
-          if not GuildD1A then return end
-          if GuildFuzzy1 then
-            table.insert(WG.SV.Guild1, {["GuildId"] = WG.SV.Guild[1], ["Type"] = WAREGUILD_STORE_ALL, ["ItemId"] = GetItemLinkItemId(GuildD1A)})
-          else
-            table.insert(WG.SV.Guild1, {["GuildId"] = WG.SV.Guild[1], ["Type"] = WAREGUILD_STORE_ALL, ["ItemLink"] = GuildD1A})
-          end
-        end,
-        width = "half",	
-        },
-        { --TakeTo
-        type = "slider",
-        name = WG.Lang.GUILD_TAKE_TO_SLIDER,
-        getFunc = function() return 0 end,
-        setFunc = function(var) GuildS1A = var end,
-        min = 0,
-        max = 10000,
-        step = 1,
-        width = "half",
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_TO,
-        func = function()
-          if not GuildD1A then return end
-          if GuildFuzzy1 then
-            table.insert(WG.SV.Guild1, {["GuildId"] = WG.SV.Guild[1], ["Type"] = WAREGUILD_TAKE_TO, ["Count"] = GuildS1A, ["ItemId"] = GetItemLinkItemId(GuildD1A)})
-          else
-            table.insert(WG.SV.Guild1, {["GuildId"] = WG.SV.Guild[1], ["Type"] = WAREGUILD_TAKE_TO, ["Count"] = GuildS1A, ["ItemLink"] = GuildD1A})
-          end
-        end,
-        width = "half",	
-        },
-        { --StoreTo
-        type = "slider",
-        name = WG.Lang.GUILD_STORE_TO_SLIDER,
-        getFunc = function() return 0 end,
-        setFunc = function(var) GuildS1B = var end,
-        min = 0,
-        max = 10000,
-        step = 1,
-        width = "half",
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_STORE_TO,
-        func = function()
-          if not GuildD1A then return end
-          if GuildFuzzy1 then
-            table.insert(WG.SV.Guild1, {["GuildId"] = WG.SV.Guild[1], ["Type"] = WAREGUILD_STORE_TO, ["Count"] = GuildS1B, ["ItemId"] = GetItemLinkItemId(GuildD1A)})
-          else
-            table.insert(WG.SV.Guild1, {["GuildId"] = WG.SV.Guild[1], ["Type"] = WAREGUILD_STORE_TO, ["Count"] = GuildS1B, ["ItemLink"] = GuildD1A})
-          end
-        end,
-        width = "half",	
-        },
-        {
-        type = "header",
-        name = GetString(SI_FURNITURETHEMETYPE1),
-        },
-        { --Store Craft Materials
-        type = "dropdown",
-        name = WG.Lang.GUILD_STORE_ALL_TYPE_DROP,
-        choices = MaterialChoices,
-        choicesValues = MaterialChoicesValue,
-        scrollable = true,
-        getFunc = function() return "/" end,
-        setFunc = function(var) 
-          if var ~= "/" then
-            GuildD1B = var
-          else
-            GuildD1B = nil
-          end
-        end,
-        width = "full",
-        },
-        { --Withdraw for Daily Writs
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_WRITS,
-        tooltip = WG.Lang.GUILD_TAKE_WRITS_TOOLTIP,
-        func = function()
-          table.insert(WG.SV.Guild1, {["GuildId"] = WG.SV.Guild[1], ["Type"] = WAREGUILD_DAILY})
-        end,
-        width = "half",	
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_STORE_ALL_TYPE,
-        func = function()
-          if not GuildD1B then return end
-          table.insert(WG.SV.Guild1, {["GuildId"] = WG.SV.Guild[1], ["Type"] = GuildD1B})
-        end,
-        width = "half",	
-        },
-        {
-        type = "header",
-        name = WG.Lang.GUILD_HEADER_STEPS,
-        },
-        { --Rules Display
-        type = "description",
-        title = GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 1 > ",
-        text = function() return Desc(WG.SV.Guild1) end,
-        width = "full",
-        enableLinks = true,
-        },
-        { --Which Line
-        type = "slider",
-        name = WG.Lang.GUILD_STEPS_SLIDER,
-        getFunc = function() return 1 end,
-        setFunc = function(var) GuildS1C = var end,
-        min = 1,
-        max = 1000,
-        step = 1,
-        width = "full",
-        },
-        { --Empty Rule
-        type = "button",
-        name = WG.Lang.GUILD_STEPS_EMPTY,
-        func = function()
-          WG.SV.Guild1 = {}
-        end,
-        width = "half",	
-        },
-        { --Delete Rule
-        type = "button",
-        name = WG.Lang.GUILD_STEPS_DELETE,
-        func = function()
-          table.remove(WG.SV.Guild1, GuildS1C)
-        end,
-        width = "half",	
-        },
-      },
-    },
-    { --Guild Rule 2
-    type = "submenu",
-		name = function() return GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 2 > "..GetGuildName(WG.SV.Guild[2] or 0) end,
-    disabled = function() if WG.SV.Guild[2] then return false else return true end end,
-		controls = {
-        { --Item Scroll
-        type = "dropdown",
-        name = WG.Lang.GUILD_ITEM_SCROLL, 
-        choices = ItemList(),
-        scrollable = true,
-        getFunc = function() if GuildD2A then return GuildD2A else return "/" end end,
-        setFunc = function(var) 
-          if var ~= "/" then 
-            GuildD2A = var
-          else 
-            GuildD2A = nil
-          end
-        end,
-        reference = "WG_Guild_2_Item",
-        width = "full",
-        },
-        { --Fuzzy
-        type = "checkbox",
-        name = WG.Lang.GUILD_FUZZY,
-        tooltip = WG.Lang.GUILD_FUZZY_TOOLTIP,
-        getFunc = function() return GuildFuzzy2 end,
-        setFunc = function(var) GuildFuzzy2 = var end,
-        width = "half",
-        },
-        { --UpdateList
-        type = "button",
-        name = WG.Lang.GUILD_UPDATE_ITEM_LIST,
-        func = function()
-          GuildD2A = nil
-          WG_Guild_2_Item.data.choices = ItemList()
-          WG_Guild_2_Item:UpdateChoices()
-        end,
-        width = "half",	
-        },
-        { --Withdraw all
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_ALL,
-        func = function()
-          if not GuildD2A then return end
-          if GuildFuzzy2 then
-            table.insert(WG.SV.Guild2, {["GuildId"] = WG.SV.Guild[2], ["Type"] = WAREGUILD_TAKE_ALL, ["ItemId"] = GetItemLinkItemId(GuildD2A)})
-          else
-            table.insert(WG.SV.Guild2, {["GuildId"] = WG.SV.Guild[2], ["Type"] = WAREGUILD_TAKE_ALL, ["ItemLink"] = GuildD2A})
-          end
-        end,
-        width = "half",
-        },
-        { --Store All
-        type = "button",
-        name = WG.Lang.GUILD_STORE_ALL,
-        func = function()
-          if not GuildD2A then return end
-          if GuildFuzzy2 then
-            table.insert(WG.SV.Guild2, {["GuildId"] = WG.SV.Guild[2], ["Type"] = WAREGUILD_STORE_ALL, ["ItemId"] = GetItemLinkItemId(GuildD2A)})
-          else
-            table.insert(WG.SV.Guild2, {["GuildId"] = WG.SV.Guild[2], ["Type"] = WAREGUILD_STORE_ALL, ["ItemLink"] = GuildD2A})
-          end
-        end,
-        width = "half",	
-        },
-        { --TakeTo
-        type = "slider",
-        name = WG.Lang.GUILD_TAKE_TO_SLIDER,
-        getFunc = function() return 0 end,
-        setFunc = function(var) GuildS2A = var end,
-        min = 0,
-        max = 10000,
-        step = 1,
-        width = "half",
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_TO,
-        func = function()
-          if not GuildD2A then return end
-          if GuildFuzzy2 then
-            table.insert(WG.SV.Guild2, {["GuildId"] = WG.SV.Guild[2], ["Type"] = WAREGUILD_TAKE_TO, ["Count"] = GuildS2A, ["ItemId"] = GetItemLinkItemId(GuildD2A)})
-          else
-            table.insert(WG.SV.Guild2, {["GuildId"] = WG.SV.Guild[2], ["Type"] = WAREGUILD_TAKE_TO, ["Count"] = GuildS2A, ["ItemLink"] = GuildD2A})
-          end
-        end,
-        width = "half",	
-        },
-        { --StoreTo
-        type = "slider",
-        name = WG.Lang.GUILD_STORE_TO_SLIDER,
-        getFunc = function() return 0 end,
-        setFunc = function(var) GuildS2B = var end,
-        min = 0,
-        max = 10000,
-        step = 1,
-        width = "half",
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_STORE_TO,
-        func = function()
-          if not GuildD2A then return end
-          if GuildFuzzy2 then
-            table.insert(WG.SV.Guild2, {["GuildId"] = WG.SV.Guild[2], ["Type"] = WAREGUILD_STORE_TO, ["Count"] = GuildS2B, ["ItemId"] = GetItemLinkItemId(GuildD2A)})
-          else
-            table.insert(WG.SV.Guild2, {["GuildId"] = WG.SV.Guild[2], ["Type"] = WAREGUILD_STORE_TO, ["Count"] = GuildS2B, ["ItemLink"] = GuildD2A})
-          end
-        end,
-        width = "half",	
-        },
-        {
-        type = "header",
-        name = GetString(SI_FURNITURETHEMETYPE1),
-        },
-        { --Store Craft Materials
-        type = "dropdown",
-        name = WG.Lang.GUILD_STORE_ALL_TYPE_DROP, 
-        choices = MaterialChoices,
-        choicesValues = MaterialChoicesValue,
-        scrollable = true,
-        getFunc = function() return "/" end,
-        setFunc = function(var) 
-          if var ~= "/" then
-            GuildD2B = var
-          else
-            GuildD2B = nil
-          end
-        end,
-        width = "full",
-        },
-        { --Withdraw for Daily Writs
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_WRITS,
-        tooltip = WG.Lang.GUILD_TAKE_WRITS_TOOLTIP,
-        func = function()
-          table.insert(WG.SV.Guild2, {["GuildId"] = WG.SV.Guild[2], ["Type"] = WAREGUILD_DAILY})
-        end,
-        width = "half",	
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_STORE_ALL_TYPE,
-        func = function()
-          if not GuildD2B then return end
-          table.insert(WG.SV.Guild2, {["GuildId"] = WG.SV.Guild[2], ["Type"] = GuildD2B})
-        end,
-        width = "half",	
-        },
-        {
-        type = "header",
-        name = WG.Lang.GUILD_HEADER_STEPS,
-        },
-        { --Rules Display
-        type = "description",
-        title = GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 2 > ",
-        text = function() return Desc(WG.SV.Guild2) end,
-        width = "full",
-        enableLinks = true,
-        },
-        { --Which Line
-        type = "slider",
-        name = WG.Lang.GUILD_STEPS_SLIDER,
-        getFunc = function() return 1 end,
-        setFunc = function(var) GuildS2C = var end,
-        min = 1,
-        max = 1000,
-        step = 1,
-        width = "full",
-        },
-        { --Empty Rule
-        type = "button",
-        name = WG.Lang.GUILD_STEPS_EMPTY,
-        func = function()
-          WG.SV.Guild2 = {}
-        end,
-        width = "half",	
-        },
-        { --Delete Rule
-        type = "button",
-        name = WG.Lang.GUILD_STEPS_DELETE,
-        func = function()
-          table.remove(WG.SV.Guild2, GuildS2C)
-        end,
-        width = "half",	
-        },
-      },
-    },
-    { --Guild Rule 3
-    type = "submenu",
-		name = function() return GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 3 > "..GetGuildName(WG.SV.Guild[3] or 0) end,
-    disabled = function() if WG.SV.Guild[3] then return false else return true end end,
-		controls = {
-        { --Item Scroll
-        type = "dropdown",
-        name = WG.Lang.GUILD_ITEM_SCROLL,
-        choices = ItemList(),
-        scrollable = true,
-        getFunc = function() if GuildD3A then return GuildD3A else return "/" end end,
-        setFunc = function(var) 
-          if var ~= "/" then 
-            GuildD3A = var
-          else 
-            GuildD3A = nil
-          end
-        end,
-        reference = "WG_Guild_3_Item",
-        width = "full",
-        },
-        { --Fuzzy
-        type = "checkbox",
-        name = WG.Lang.GUILD_FUZZY,
-        tooltip = WG.Lang.GUILD_FUZZY_TOOLTIP,
-        getFunc = function() return GuildFuzzy3 end,
-        setFunc = function(var) GuildFuzzy3 = var end,
-        width = "half",
-        },
-        { --UpdateList
-        type = "button",
-        name = WG.Lang.GUILD_UPDATE_ITEM_LIST,
-        func = function()
-          GuildD3A = nil
-          WG_Guild_3_Item.data.choices = ItemList()
-          WG_Guild_3_Item:UpdateChoices()
-        end,
-        width = "half",	
-        },
-        { --Withdraw all
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_ALL,
-        func = function()
-          if not GuildD3A then return end
-          if GuildFuzzy3 then
-            table.insert(WG.SV.Guild3, {["GuildId"] = WG.SV.Guild[3], ["Type"] = WAREGUILD_TAKE_ALL, ["ItemId"] = GetItemLinkItemId(GuildD3A)})
-          else
-            table.insert(WG.SV.Guild3, {["GuildId"] = WG.SV.Guild[3], ["Type"] = WAREGUILD_TAKE_ALL, ["ItemLink"] = GuildD3A})
-          end
-        end,
-        width = "half",	
-        },
-        { --Store All
-        type = "button",
-        name = WG.Lang.GUILD_STORE_ALL,
-        func = function()
-          if not GuildD3A then return end
-          if GuildFuzzy3 then
-            table.insert(WG.SV.Guild3, {["GuildId"] = WG.SV.Guild[3], ["Type"] = WAREGUILD_STORE_ALL, ["ItemId"] = GetItemLinkItemId(GuildD3A)})
-          else
-            table.insert(WG.SV.Guild3, {["GuildId"] = WG.SV.Guild[3], ["Type"] = WAREGUILD_STORE_ALL, ["ItemLink"] = GuildD3A})
-          end
-        end,
-        width = "half",	
-        },
-        { --TakeTo
-        type = "slider",
-        name = WG.Lang.GUILD_TAKE_TO_SLIDER,
-        getFunc = function() return 0 end,
-        setFunc = function(var) GuildS3A = var end,
-        min = 0,
-        max = 10000,
-        step = 1,
-        width = "half",
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_TO,
-        func = function()
-          if not GuildD3A then return end
-          if GuildFuzzy3 then
-            table.insert(WG.SV.Guild3, {["GuildId"] = WG.SV.Guild[3], ["Type"] = WAREGUILD_TAKE_TO, ["Count"] = GuildS3A, ["ItemId"] = GetItemLinkItemId(GuildD3A)})
-          else
-            table.insert(WG.SV.Guild3, {["GuildId"] = WG.SV.Guild[3], ["Type"] = WAREGUILD_TAKE_TO, ["Count"] = GuildS3A, ["ItemLink"] = GuildD3A})
-          end
-        end,
-        width = "half",	
-        },
-        { --StoreTo
-        type = "slider",
-        name = WG.Lang.GUILD_STORE_TO_SLIDER,
-        getFunc = function() return 0 end,
-        setFunc = function(var) GuildS3B = var end,
-        min = 0,
-        max = 10000,
-        step = 1,
-        width = "half",
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_STORE_TO,
-        func = function()
-          if not GuildD3A then return end
-          if GuildFuzzy3 then
-            table.insert(WG.SV.Guild3, {["GuildId"] = WG.SV.Guild[3], ["Type"] = WAREGUILD_STORE_TO, ["Count"] = GuildS3B, ["ItemId"] = GetItemLinkItemId(GuildD3A)})
-          else
-            table.insert(WG.SV.Guild3, {["GuildId"] = WG.SV.Guild[3], ["Type"] = WAREGUILD_STORE_TO, ["Count"] = GuildS3B, ["ItemLink"] = GuildD3A})
-          end
-        end,
-        width = "half",	
-        },
-        {
-        type = "header",
-        name = GetString(SI_FURNITURETHEMETYPE1),
-        },
-        { --Store Craft Materials
-        type = "dropdown",
-        name = WG.Lang.GUILD_STORE_ALL_TYPE_DROP, 
-        choices = MaterialChoices,
-        choicesValues = MaterialChoicesValue,
-        scrollable = true,
-        getFunc = function() return "/" end,
-        setFunc = function(var) 
-          if var ~= "/" then
-            GuildD3B = var
-          else
-            GuildD3B = nil
-          end
-        end,
-        width = "full",
-        },
-        { --Withdraw for Daily Writs
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_WRITS,
-        tooltip = WG.Lang.GUILD_TAKE_WRITS_TOOLTIP,
-        func = function()
-          table.insert(WG.SV.Guild3, {["GuildId"] = WG.SV.Guild[3], ["Type"] = WAREGUILD_DAILY})
-        end,
-        width = "half",	
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_STORE_ALL_TYPE,
-        func = function()
-          if not GuildD3B then return end
-          table.insert(WG.SV.Guild3, {["GuildId"] = WG.SV.Guild[3], ["Type"] = GuildD3B})
-        end,
-        width = "half",	
-        },
-        {
-        type = "header",
-        name = WG.Lang.GUILD_HEADER_STEPS,
-        },
-        { --Rules Display
-        type = "description",
-        title = GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 3 > ",
-        text = function() return Desc(WG.SV.Guild3) end,
-        width = "full",
-        enableLinks = true,
-        },
-        { --Which Line
-        type = "slider",
-        name = WG.Lang.GUILD_STEPS_SLIDER,
-        getFunc = function() return 1 end,
-        setFunc = function(var) GuildS3C = var end,
-        min = 1,
-        max = 1000,
-        step = 1,
-        width = "full",
-        },
-        { --Empty Rule
-        type = "button",
-        name = WG.Lang.GUILD_STEPS_EMPTY,
-        func = function()
-          WG.SV.Guild3 = {}
-        end,
-        width = "half", 
-        },
-        { --Delete Rule
-        type = "button",
-        name = WG.Lang.GUILD_STEPS_DELETE,
-        func = function()
-          table.remove(WG.SV.Guild3, GuildS3C)
-        end,
-        width = "half",	
-        },
-      },
-    },
-    { --Guild Rule 4
-    type = "submenu",
-		name = function() return GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 4 > "..GetGuildName(WG.SV.Guild[4] or 0) end,
-    disabled = function() if WG.SV.Guild[4] then return false else return true end end,
-		controls = {
-        { --Item Scroll
-        type = "dropdown",
-        name = WG.Lang.GUILD_ITEM_SCROLL, 
-        choices = ItemList(),
-        scrollable = true,
-        getFunc = function() if GuildD4A then return GuildD4A else return "/" end end,
-        setFunc = function(var) 
-          if var ~= "/" then 
-            GuildD4A = var
-          else 
-            GuildD4A = nil
-          end
-        end,
-        reference = "WG_Guild_4_Item",
-        width = "full",
-        },
-        { --Fuzzy
-        type = "checkbox",
-        name = WG.Lang.GUILD_FUZZY,
-        tooltip = WG.Lang.GUILD_FUZZY_TOOLTIP,
-        getFunc = function() return GuildFuzzy4 end,
-        setFunc = function(var) GuildFuzzy4 = var end,
-        width = "half",
-        },
-        { --UpdateList
-        type = "button",
-        name = WG.Lang.GUILD_UPDATE_ITEM_LIST,
-        func = function()
-          GuildD4A = nil
-          WG_Guild_4_Item.data.choices = ItemList()
-          WG_Guild_4_Item:UpdateChoices()
-        end,
-        width = "half",	
-        },
-        { --Withdraw all
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_ALL,
-        func = function()
-          if not GuildD4A then return end
-          if GuildFuzzy4 then
-            table.insert(WG.SV.Guild4, {["GuildId"] = WG.SV.Guild[4], ["Type"] = WAREGUILD_TAKE_ALL, ["ItemId"] = GetItemLinkItemId(GuildD4A)})
-          else
-            table.insert(WG.SV.Guild4, {["GuildId"] = WG.SV.Guild[4], ["Type"] = WAREGUILD_TAKE_ALL, ["ItemLink"] = GuildD4A})
-          end
-        end,
-        width = "half",	
-        },
-        { --Store All
-        type = "button",
-        name = WG.Lang.GUILD_STORE_ALL,
-        func = function()
-          if not GuildD4A then return end
-          if GuildFuzzy4 then
-            table.insert(WG.SV.Guild4, {["GuildId"] = WG.SV.Guild[4], ["Type"] = WAREGUILD_STORE_ALL, ["ItemId"] = GetItemLinkItemId(GuildD4A)})
-          else
-            table.insert(WG.SV.Guild4, {["GuildId"] = WG.SV.Guild[4], ["Type"] = WAREGUILD_STORE_ALL, ["ItemLink"] = GuildD4A})
-          end
-        end,
-        width = "half",	
-        },
-        { --TakeTo
-        type = "slider",
-        name = WG.Lang.GUILD_TAKE_TO_SLIDER,
-        getFunc = function() return 0 end,
-        setFunc = function(var) GuildS4A = var end,
-        min = 0,
-        max = 10000,
-        step = 1,
-        width = "half",
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_TO,
-        func = function()
-          if not GuildD4A then return end
-          if GuildFuzzy4 then
-            table.insert(WG.SV.Guild4, {["GuildId"] = WG.SV.Guild[4], ["Type"] = WAREGUILD_TAKE_TO, ["Count"] = GuildS4A, ["ItemId"] = GetItemLinkItemId(GuildD4A)})
-          else
-            table.insert(WG.SV.Guild4, {["GuildId"] = WG.SV.Guild[4], ["Type"] = WAREGUILD_TAKE_TO, ["Count"] = GuildS4A, ["ItemLink"] = GuildD4A})
-          end
-        end,
-        width = "half",	
-        },
-        { --StoreTo
-        type = "slider",
-        name = WG.Lang.GUILD_STORE_TO_SLIDER,
-        getFunc = function() return 0 end,
-        setFunc = function(var) GuildS4B = var end,
-        min = 0,
-        max = 10000,
-        step = 1,
-        width = "half",
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_STORE_TO,
-        func = function()
-          if not GuildD4A then return end
-          if GuildFuzzy4 then
-            table.insert(WG.SV.Guild4, {["GuildId"] = WG.SV.Guild[4], ["Type"] = WAREGUILD_STORE_TO, ["Count"] = GuildS4B, ["ItemId"] = GetItemLinkItemId(GuildD4A)})
-          else
-            table.insert(WG.SV.Guild4, {["GuildId"] = WG.SV.Guild[4], ["Type"] = WAREGUILD_STORE_TO, ["Count"] = GuildS4B, ["ItemLink"] = GuildD4A})
-          end
-        end,
-        width = "half",	
-        },
-        {
-        type = "header",
-        name = GetString(SI_FURNITURETHEMETYPE1),
-        },
-        { --Store Craft Materials
-        type = "dropdown",
-        name = WG.Lang.GUILD_STORE_ALL_TYPE_DROP, 
-        choices = MaterialChoices,
-        choicesValues = MaterialChoicesValue,
-        scrollable = true,
-        getFunc = function() return "/" end,
-        setFunc = function(var) 
-          if var ~= "/" then
-            GuildD4B = var
-          else
-            GuildD4B = nil
-          end
-        end,
-        width = "full",
-        },
-        { --Withdraw for Daily Writs
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_WRITS,
-        tooltip = WG.Lang.GUILD_TAKE_WRITS_TOOLTIP,
-        func = function()
-          table.insert(WG.SV.Guild4, {["GuildId"] = WG.SV.Guild[4], ["Type"] = WAREGUILD_DAILY})
-        end,
-        width = "half",	
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_STORE_ALL_TYPE,
-        func = function()
-          if not GuildD4B then return end
-          table.insert(WG.SV.Guild4, {["GuildId"] = WG.SV.Guild[4], ["Type"] = GuildD4B})
-        end,
-        width = "half",	
-        },
-        {
-        type = "header",
-        name = WG.Lang.GUILD_HEADER_STEPS,
-        },
-        { --Rules Display
-        type = "description",
-        title = GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 4 > ",
-        text = function() return Desc(WG.SV.Guild4) end,
-        width = "full",
-        enableLinks = true,
-        },
-        { --Which Line
-        type = "slider",
-        name = WG.Lang.GUILD_STEPS_SLIDER,
-        getFunc = function() return 1 end,
-        setFunc = function(var) GuildS4C = var end,
-        min = 1,
-        max = 1000,
-        step = 1,
-        width = "full",
-        },
-        { --Empty Rule
-        type = "button",
-        name = WG.Lang.GUILD_STEPS_EMPTY,
-        func = function()
-          WG.SV.Guild4 = {}
-        end,
-        width = "half",	
-        },
-        { --Delete Rule
-        type = "button",
-        name = WG.Lang.GUILD_STEPS_DELETE,
-        func = function()
-          table.remove(WG.SV.Guild4, GuildS4C)
-        end,
-        width = "half",	
-        },
-      },
-    },
-    { --Guild Rule 5
-    type = "submenu",
-		name = function() return GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 5 > "..GetGuildName(WG.SV.Guild[5] or 0) end,
-    disabled = function() if WG.SV.Guild[5] then return false else return true end end,
-		controls = {
-        { --Item Scroll
-        type = "dropdown",
-        name = WG.Lang.GUILD_ITEM_SCROLL, 
-        choices = ItemList(),
-        scrollable = true,
-        getFunc = function() if GuildD5A then return GuildD5A else return "/" end end,
-        setFunc = function(var) 
-          if var ~= "/" then 
-            GuildD5A = var
-          else 
-            GuildD5A = nil
-          end
-        end,
-        reference = "WG_Guild_5_Item",
-        width = "full",
-        },
-        { --Fuzzy
-        type = "checkbox",
-        name = WG.Lang.GUILD_FUZZY,
-        tooltip = WG.Lang.GUILD_FUZZY_TOOLTIP,
-        getFunc = function() return GuildFuzzy5 end,
-        setFunc = function(var) GuildFuzzy5 = var end,
-        width = "half",
-        },
-        { --UpdateList
-        type = "button",
-        name = WG.Lang.GUILD_UPDATE_ITEM_LIST,
-        func = function()
-          GuildD5A = nil
-          WG_Guild_5_Item.data.choices = ItemList()
-          WG_Guild_5_Item:UpdateChoices()
-        end,
-        width = "half",	
-        },
-        { --Withdraw all
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_ALL,
-        func = function()
-          if not GuildD5A then return end
-          if GuildFuzzy5 then
-            table.insert(WG.SV.Guild5, {["GuildId"] = WG.SV.Guild[5], ["Type"] = WAREGUILD_TAKE_ALL, ["ItemId"] = GetItemLinkItemId(GuildD5A)})
-          else
-            table.insert(WG.SV.Guild5, {["GuildId"] = WG.SV.Guild[5], ["Type"] = WAREGUILD_TAKE_ALL, ["ItemLink"] = GuildD5A})
-          end
-        end,
-        width = "half",	
-        },
-        { --Store All
-        type = "button",
-        name = WG.Lang.GUILD_STORE_ALL,
-        func = function()
-          if not GuildD5A then return end
-          if GuildFuzzy5 then
-            table.insert(WG.SV.Guild5, {["GuildId"] = WG.SV.Guild[5], ["Type"] = WAREGUILD_STORE_ALL, ["ItemId"] = GetItemLinkItemId(GuildD5A)})
-          else
-            table.insert(WG.SV.Guild5, {["GuildId"] = WG.SV.Guild[5], ["Type"] = WAREGUILD_STORE_ALL, ["ItemLink"] = GuildD5A})
-          end
-        end,
-        width = "half",	
-        },
-        { --TakeTo
-        type = "slider",
-        name = WG.Lang.GUILD_TAKE_TO_SLIDER,
-        getFunc = function() return 0 end,
-        setFunc = function(var) GuildS5A = var end,
-        min = 0,
-        max = 10000,
-        step = 1,
-        width = "half",
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_TO,
-        func = function()
-          if not GuildD5A then return end
-          if GuildFuzzy5 then
-            table.insert(WG.SV.Guild5, {["GuildId"] = WG.SV.Guild[5], ["Type"] = WAREGUILD_TAKE_TO, ["Count"] = GuildS5A, ["ItemId"] = GetItemLinkItemId(GuildD5A)})
-          else
-            table.insert(WG.SV.Guild5, {["GuildId"] = WG.SV.Guild[5], ["Type"] = WAREGUILD_TAKE_TO, ["Count"] = GuildS5A, ["ItemLink"] = GuildD5A})
-          end
-        end,
-        width = "half",	
-        },
-        { --StoreTo
-        type = "slider",
-        name = WG.Lang.GUILD_STORE_TO_SLIDER,
-        getFunc = function() return 0 end,
-        setFunc = function(var) GuildS5B = var end,
-        min = 0,
-        max = 10000,
-        step = 1,
-        width = "half",
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_STORE_TO,
-        func = function()
-          if not GuildD5A then return end
-          if GuildFuzzy5 then
-            table.insert(WG.SV.Guild5, {["GuildId"] = WG.SV.Guild[5], ["Type"] = WAREGUILD_STORE_TO, ["Count"] = GuildS5B, ["ItemId"] = GetItemLinkItemId(GuildD5A)})
-          else
-            table.insert(WG.SV.Guild5, {["GuildId"] = WG.SV.Guild[5], ["Type"] = WAREGUILD_STORE_TO, ["Count"] = GuildS5B, ["ItemLink"] = GuildD5A})
-          end
-        end,
-        width = "half",	
-        },
-        {
-        type = "header",
-        name = GetString(SI_FURNITURETHEMETYPE1),
-        },
-        { --Store Craft Materials
-        type = "dropdown",
-        name = WG.Lang.GUILD_STORE_ALL_TYPE_DROP, 
-        choices = MaterialChoices,
-        choicesValues = MaterialChoicesValue,
-        scrollable = true,
-        getFunc = function() return "/" end,
-        setFunc = function(var) 
-          if var ~= "/" then
-            GuildD5B = var
-          else
-            GuildD5B = nil
-          end
-        end,
-        width = "full",
-        },
-        { --Withdraw for Daily Writs
-        type = "button",
-        name = WG.Lang.GUILD_TAKE_WRITS,
-        tooltip = WG.Lang.GUILD_TAKE_WRITS_TOOLTIP,
-        func = function()
-          table.insert(WG.SV.Guild5, {["GuildId"] = WG.SV.Guild[5], ["Type"] = WAREGUILD_DAILY})
-        end,
-        width = "half",	
-        },
-        { 
-        type = "button",
-        name = WG.Lang.GUILD_STORE_ALL_TYPE,
-        func = function()
-          if not GuildD5B then return end
-          table.insert(WG.SV.Guild5, {["GuildId"] = WG.SV.Guild[5], ["Type"] = GuildD5B})
-        end,
-        width = "half",	
-        },
-        {
-        type = "header",
-        name = WG.Lang.GUILD_HEADER_STEPS,
-        },
-        { --Rules Display
-        type = "description",
-        title = GetString(SI_GAMEPAD_GUILD_BANK_CATEGORY_HEADER).." 5 > ",
-        text = function() return Desc(WG.SV.Guild5) end,
-        width = "full",
-        enableLinks = true,
-        },
-        { --Which Line
-        type = "slider",
-        name = WG.Lang.GUILD_STEPS_SLIDER,
-        getFunc = function() return 1 end,
-        setFunc = function(var) GuildS5C = var end,
-        min = 1,
-        max = 1000,
-        step = 1,
-        width = "full",
-        },
-        { --Empty Rule
-        type = "button",
-        name = WG.Lang.GUILD_STEPS_EMPTY,
-        func = function()
-          WG.SV.Guild5 = {}
-        end,
-        width = "half",	
-        },
-        { --Delete Rule
-        type = "button",
-        name = WG.Lang.GUILD_STEPS_DELETE,
-        func = function()
-          table.remove(WG.SV.Guild5, GuildS5C)
-        end,
-        width = "half",	
-        },
-      },
-    },
+    GuildSelector(1),
+    GuildSelector(2),
+    GuildSelector(3),
+    GuildSelector(4),
+    GuildSelector(5),
+    GuildRules(1),
+    GuildRules(2),
+    GuildRules(3),
+    GuildRules(4),
+    GuildRules(5),
     { --Clipboard
     type = "submenu",
 		name = WG.Lang.CLIP,
@@ -1262,11 +671,7 @@ function WG.BuildMenu()
         name = GetString(SI_UI_ERROR_COPY),
         func = function()
           if not ClipGuild then return end
-          if ClipGuild == 1 then ClipSteps = WG.SV.Guild1 end
-          if ClipGuild == 2 then ClipSteps = WG.SV.Guild2 end
-          if ClipGuild == 3 then ClipSteps = WG.SV.Guild3 end
-          if ClipGuild == 4 then ClipSteps = WG.SV.Guild4 end
-          if ClipGuild == 5 then ClipSteps = WG.SV.Guild5 end
+          ClipSteps = WG.SV["Guild" .. ClipGuild]
         end,
         width = "half",	
         },
@@ -1275,11 +680,7 @@ function WG.BuildMenu()
         name = WG.Lang.CLIP_PASTE,
         func = function()
           if not ClipGuild then return end
-          if ClipGuild == 1 then WG.SV.Guild1 = CopySteps(WG.SV.Guild[1], ClipSteps) end
-          if ClipGuild == 2 then WG.SV.Guild2 = CopySteps(WG.SV.Guild[2], ClipSteps) end
-          if ClipGuild == 3 then WG.SV.Guild3 = CopySteps(WG.SV.Guild[3], ClipSteps) end
-          if ClipGuild == 4 then WG.SV.Guild4 = CopySteps(WG.SV.Guild[4], ClipSteps) end
-          if ClipGuild == 5 then WG.SV.Guild5 = CopySteps(WG.SV.Guild[5], ClipSteps) end
+          WG.SV["Guild" .. ClipGuild] = CopySteps(WG.SV.Guild[ClipGuild], ClipSteps)
         end,
         width = "half",	
         },
